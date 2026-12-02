@@ -40,6 +40,14 @@ def entry(cx, at, kind, row):
     }
     if kind == "worker":
         result["role"] = row["role"]
+        result["person"] = row["person"]
+        duty = registry.duty_at(cx, row["code"], at)
+        result["duty"] = (
+            {"code": duty["code"], "start": duty["start"], "finish": duty["finish"]} if duty else None
+        )
+        result["duty_records"] = cx.execute(
+            "SELECT count(*) FROM duties WHERE worker=?", (row["code"],),
+        ).fetchone()[0]
         result["eligible_badges"] = cx.execute(
             """SELECT count(*) FROM badges WHERE worker=? AND person_epoch=?
                AND withdrawn IS NULL AND issued_at<=? AND valid_until>?""",

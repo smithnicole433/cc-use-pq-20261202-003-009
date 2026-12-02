@@ -53,6 +53,8 @@ def resources_for(cx, trip, now, driver, escort, vehicle, *, refresh=False):
     second, second_cert = registry.operational_worker(cx, escort, "escort", at, stop)
     if first["employer"] != expected or second["employer"] != expected or driver == escort:
         deny("两名派遣人员须是本机构的不同岗位成员")
+    if first["person"] == second["person"]:
+        deny("同一实名主体即使登记为不同岗位，也不能同时占据同一派遣的司机与随车照护岗位")
     unit, unit_cert = registry.operational_vehicle(
         cx, vehicle, expected, at, stop, json.loads(trip["equipment"]),
     )
@@ -125,12 +127,22 @@ def qualifications(cx, now, current):
     for role in ("driver", "escort"):
         if not credential_matches(cx, now, current, role):
             return f"{role}_eligibility_changed"
+        if registry.position_has_duties(cx, current[role]) and registry.duty_at(cx, current[role], now) is None:
+            return f"{role}_duty_ended"
     vehicle = registry.find(cx, "vehicles", current["vehicle"])
     if not vehicle["enabled"] or vehicle["epoch"] != current["vehicle_epoch"]:
         return "vehicle_eligibility_changed"
     if not registry.held_certificate(cx, "vehicle", current["vehicle_certificate"], current["vehicle"], now):
         return "vehicle_eligibility_changed"
     return None
+
+
+def qualification_fault(reason):
+    """把资格/当班核对结果映射为稳定拒绝码。"""
+    if reason and reason.endswith("_duty_ended"):
+        clash("duty_not_active", "当前派遣岗位已不在当班区间，请先办理换班接力或重新派遣")
+    if reason:
+        clash("plan_qualification_changed", "当前人员或车辆资格已变化")
 
 
 def stable_acknowledgments(cx, now, current):
@@ -152,8 +164,11 @@ def affirm(cx, now, identity, data):
         clash("plan_changed", "派遣编号已变更")
     if identity.role not in {"driver", "escort"} or current[identity.role] != identity.worker:
         deny()
+    registry.require_duty_live(cx, now, identity.worker)
     reason = qualifications(cx, now, current)
-    if reason or identity.certificate != current[f"{identity.role}_certificate"]:
+    if reason:
+        qualification_fault(reason)
+    if identity.certificate != current[f"{identity.role}_certificate"]:
         clash("plan_qualification_changed", "派遣资格已变化，请联系调度重新核验")
     if trip["stage"] not in {"assigned", "ready", "in_care"}:
         clash("stage_locked", "当前阶段不能确认到岗")

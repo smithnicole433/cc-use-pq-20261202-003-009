@@ -96,6 +96,11 @@ def close_assignment(cx, now, row, reason):
         """UPDATE ceremonies SET state='void',changed_at=?,reason=? WHERE trip=? AND state='open'""",
         (now, reason, row["code"]),
     )
+    cx.execute(
+        """UPDATE relays SET state='void',completed_at=?,reason=?
+           WHERE trip=? AND state='open'""",
+        (now, reason, row["code"]),
+    )
 
 
 def amend(cx, now, identity, data):
@@ -150,6 +155,7 @@ def summary(row):
         "trip": row["code"], "sender": row["sender"], "destination": row["destination"],
         "carrier": row["carrier"], "window_start": row["window_start"], "window_end": row["window_end"],
         "equipment": json.loads(row["equipment"]), "stage": row["stage"], "version": row["version"],
-        "custody_org": row["custody_org"], "suspended": bool(row["suspended"]),
+        "custody_org": row["custody_org"], "custody_worker": row["custody_worker"],
+        "suspended": bool(row["suspended"]),
         "changed_at": row["changed_at"],
     }

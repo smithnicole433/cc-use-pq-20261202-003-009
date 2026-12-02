@@ -5,7 +5,7 @@ import hmac
 import secrets
 
 from ..contract import (
-    Identity, clash, hex_digest, identifier, integer, obj, reject, unauthenticated,
+    Fault, Identity, clash, hex_digest, identifier, integer, obj, reject, unauthenticated,
 )
 from ..evidence import ledger
 from . import registry
@@ -51,7 +51,7 @@ def retire(cx, now, code):
 
 def credential_state(cx, now, badge_code):
     row = cx.execute(
-        """SELECT b.*,w.epoch,w.employer,w.role,w.enabled,e.active
+        """SELECT b.*,w.epoch,w.employer,w.role,w.enabled,w.person,w.display,e.active
            FROM badges b JOIN workers w ON w.code=b.worker
            JOIN employers e ON e.code=w.employer WHERE b.code=?""",
         (badge_code,),
@@ -64,20 +64,35 @@ def credential_state(cx, now, badge_code):
 
 
 def stamp_live(cx, now, badge, worker, epoch, certificate):
+    """核对冻结时的设备证明仍支持某岗位身份（同一主体的设备可选择其其他岗位）。"""
     row = credential_state(cx, now, badge)
-    return bool(
-        row and row["worker"] == worker and row["epoch"] == epoch
-        and registry.held_certificate(cx, "worker", certificate, worker, now)
-    )
+    if not row:
+        return False
+    position = registry.worker_at(cx, worker, now)
+    if not registry.active_worker(position):
+        return False
+    if position["person"] != row["person"] or position["epoch"] != epoch:
+        return False
+    return registry.held_certificate(cx, "worker", certificate, worker, now) is not None
 
 
-def request(cx, now, badge_code, purpose, command_digest):
+def request(cx, now, badge_code, purpose, command_digest, selection=None):
     badge = credential_state(cx, now, identifier(badge_code, "设备编号"))
     if badge is None:
         unauthenticated()
-    certificate = registry.current_certificate(cx, "worker", badge["worker"], now)
-    if certificate is None:
-        unauthenticated()
+    if selection is None:
+        position_code = badge["worker"]
+        person_code = badge["person"]
+        certificate = registry.current_certificate(cx, "worker", position_code, now)
+        if certificate is None:
+            unauthenticated()
+    else:
+        position = registry.resolve_selector(cx, now, badge, selection)
+        position_code = position["code"]
+        person_code = position["person"]
+        certificate = registry.current_certificate(cx, "worker", position_code, now)
+        if certificate is None:
+            unauthenticated()
     outstanding = cx.execute(
         """SELECT count(*) FROM challenges WHERE badge=? AND state='open' AND expires_at>?""",
         (badge_code, now),
@@ -87,9 +102,11 @@ def request(cx, now, badge_code, purpose, command_digest):
     nonce = secrets.token_hex(32)
     expiry = min(now + CHALLENGE_TTL, badge["valid_until"], certificate["finish"])
     cx.execute(
-        """INSERT INTO challenges(nonce,badge,certificate,person_epoch,issued_at,expires_at,state,purpose,command_digest)
-           VALUES(?,?,?,?,?,?,'open',?,?)""",
-        (nonce, badge_code, certificate["code"], badge["epoch"], now, expiry, purpose, command_digest),
+        """INSERT INTO challenges(nonce,badge,certificate,position,person,person_epoch,
+                                  issued_at,expires_at,state,purpose,command_digest)
+           VALUES(?,?,?,?,?,?,?,?,'open',?,?)""",
+        (nonce, badge_code, certificate["code"], position_code, person_code, badge["epoch"],
+         now, expiry, purpose, command_digest),
     )
     return {"challenge": nonce, "issued_at": now, "expires_at": expiry, "purpose": purpose,
             "digest": command_digest, "badge": badge_code}
@@ -102,7 +119,7 @@ def obtain_response(key, nonce, purpose, command_digest):
     return hmac.new(key, domain, hashlib.sha256).hexdigest()
 
 
-def finish(cx, now, master, badge_code, nonce, response, purpose, command_digest):
+def finish(cx, now, master, badge_code, nonce, response, purpose, command_digest, selection=None):
     badge_code = identifier(badge_code, "设备")
     nonce = hex_digest(nonce)
     response = hex_digest(response)
@@ -117,7 +134,21 @@ def finish(cx, now, master, badge_code, nonce, response, purpose, command_digest
     badge = credential_state(cx, now, badge_code)
     if not badge or challenge["person_epoch"] != badge["epoch"]:
         return None
-    certificate = registry.held_certificate(cx, "worker", challenge["certificate"], badge["worker"], now)
+    # 挑战在发起时已把本次声明的岗位和资格绑定；命令正文摘要又锁定了选择。
+    acting_code = challenge["position"] or badge["worker"]
+    if selection is not None:
+        try:
+            chosen = registry.resolve_selector(cx, now, badge, selection)
+        except Fault:
+            return None
+        if chosen["code"] != acting_code:
+            return None
+    position = registry.worker_at(cx, acting_code, now)
+    if not registry.active_worker(position) or position["person"] != badge["person"]:
+        return None
+    certificate = registry.held_certificate(
+        cx, "worker", challenge["certificate"], acting_code, now,
+    )
     if certificate is None:
         return None
     key = secret_for(master, badge_code, badge["worker"], badge["epoch"])
@@ -127,7 +158,10 @@ def finish(cx, now, master, badge_code, nonce, response, purpose, command_digest
     used = cx.execute("UPDATE challenges SET state='used' WHERE nonce=? AND state='open'", (nonce,))
     if used.rowcount != 1:
         clash("challenge_spent", "挑战已完成")
-    return Identity(badge["worker"], badge["employer"], badge["role"], badge_code, badge["epoch"], certificate["code"])
+    return Identity(
+        acting_code, position["employer"], position["role"], badge_code, position["epoch"],
+        certificate["code"], person=position["person"], display=position["display"],
+    )
 
 
 def expire(cx, now):

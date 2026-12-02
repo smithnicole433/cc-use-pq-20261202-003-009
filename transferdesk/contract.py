@@ -156,7 +156,11 @@ def parse(raw):
 
 @dataclass(frozen=True)
 class Identity:
-    """一次通过设备证明的人员身份。"""
+    """一次通过设备证明的当班岗位身份。
+
+    ``worker`` 是本次命令实际履责的岗位编号（名册 workers 行）；
+    ``person`` 是该岗位所属的实名主体，同一自然人可拥有多个岗位。
+    """
 
     worker: str
     employer: str
@@ -164,3 +168,29 @@ class Identity:
     badge: str
     credential_epoch: int
     certificate: str
+    person: str = ""
+    display: str = ""
+    duty: str | None = None
+
+
+# 命令正文里用于显式选择本次有效岗位的字段。选择值可以是岗位编号，
+# 也可以是该实名主体名下唯一的岗位角色（例如 position="escort"）。
+SELECTOR_KEYS = ("position", "post", "position_code", "identity")
+SELECTOR_ALL_KEYS = SELECTOR_KEYS
+
+
+def extract_selector(body):
+    """从命令正文取出操作者声明的当班岗位选择；未声明时返回 None。"""
+    if not isinstance(body, dict):
+        return None
+    for key in SELECTOR_KEYS:
+        if key in body:
+            return body[key]
+    return None
+
+
+def without_selector(body):
+    """业务契约只接收岗位字段之外的原始正文，选择结果已落在 Identity 上。"""
+    if not isinstance(body, dict):
+        return body
+    return {key: value for key, value in body.items() if key not in SELECTOR_ALL_KEYS}

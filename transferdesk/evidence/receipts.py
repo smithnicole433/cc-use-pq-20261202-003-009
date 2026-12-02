@@ -1,25 +1,31 @@
-"""冻结双边实名签认及其当时的责任边界。"""
+"""冻结双边实名签认及其当时的岗位角色与责任边界。"""
 
 from ..contract import integer
 
 
 def record(cx, now, ceremony, trip, identity, to_employer):
     row = cx.execute(
-        """INSERT INTO custody_receipts(ceremony,trip,plan,stage,first_worker,first_badge,first_certificate,
-                  second_worker,second_badge,second_certificate,sender,destination,carrier,
-                  from_employer,to_employer,old_version,new_version,transferred_at)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *""",
-        (ceremony["code"], trip["code"], ceremony["plan"], ceremony["stage"], ceremony["starter"],
-         ceremony["starter_badge"], ceremony["starter_certificate"], identity.worker, identity.badge,
-         identity.certificate, trip["sender"], trip["destination"], trip["carrier"], trip["custody_org"],
-         to_employer, trip["version"], trip["version"] + 1, now),
+        """INSERT INTO custody_receipts(ceremony,trip,plan,stage,first_worker,first_person,
+                  first_role,first_display,first_badge,first_certificate,
+                  second_worker,second_person,second_role,second_display,second_badge,
+                  second_certificate,sender,destination,carrier,from_employer,to_employer,
+                  old_version,new_version,transferred_at)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *""",
+        (ceremony["code"], trip["code"], ceremony["plan"], ceremony["stage"],
+         ceremony["starter"], ceremony["starter_person"] or ceremony["starter"],
+         ceremony["starter_role"], ceremony["starter_display"],
+         ceremony["starter_badge"], ceremony["starter_certificate"],
+         identity.worker, identity.person or identity.worker, identity.role, identity.display,
+         identity.badge, identity.certificate, trip["sender"], trip["destination"], trip["carrier"],
+         trip["custody_org"], to_employer, trip["version"], trip["version"] + 1, now),
     ).fetchone()
     return row
 
 
 def render(row, identity):
     base = {key: row[key] for key in (
-        "seq", "ceremony", "trip", "plan", "stage", "first_worker", "second_worker",
+        "seq", "ceremony", "trip", "plan", "stage", "first_worker", "first_person", "first_role",
+        "first_display", "second_worker", "second_person", "second_role", "second_display",
         "from_employer", "to_employer", "old_version", "new_version", "transferred_at",
     )}
     if identity.role == "auditor":
@@ -42,8 +48,10 @@ def visible(cx, identity, trip, marker, count):
         clause = "second_worker=? AND stage='arrival'"
         visibility = (identity.worker,)
     else:
-        clause = "(first_worker=? OR second_worker=? OR plan IN (SELECT code FROM plans WHERE driver=?))"
-        visibility = (identity.worker, identity.worker, identity.worker)
+        person = identity.person or identity.worker
+        clause = ("(first_worker=? OR second_worker=? OR first_person=? OR second_person=? "
+                  "OR plan IN (SELECT code FROM plans WHERE driver=? OR escort=?))")
+        visibility = (identity.worker, identity.worker, person, person, identity.worker, identity.worker)
     rows = cx.execute(
         f"""SELECT * FROM custody_receipts WHERE trip=? AND seq>? AND {clause}
             ORDER BY seq LIMIT ?""",

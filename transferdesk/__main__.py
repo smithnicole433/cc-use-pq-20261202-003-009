@@ -38,6 +38,11 @@ def arguments():
     withdraw = modes.add_parser("withdraw-cert", help="撤销已登记的资格")
     withdraw.add_argument("kind", choices=("worker", "vehicle"))
     withdraw.add_argument("code")
+    duty_add = modes.add_parser("register-duty", help="为岗位登记一条当班区间 JSON 文件")
+    duty_add.add_argument("document", type=Path)
+    duty_close = modes.add_parser("close-duty", help="提前结束一条当班区间")
+    duty_close.add_argument("code")
+    duty_close.add_argument("--reason", default="shift_closed")
     serve = modes.add_parser("serve", help="监听本机回环接口")
     serve.add_argument("--port", default=8061, type=int)
     for name, usage in (
@@ -99,6 +104,10 @@ def run(args):
         return service.enable(args.kind, args.code, args.value == "enable")
     if args.mode == "withdraw-cert":
         return service.withdraw(args.kind, args.code)
+    if args.mode == "register-duty":
+        return service.register_duty(parse(files.read_path(args.document, private=True)))
+    if args.mode == "close-duty":
+        return service.close_duty(args.code, args.reason)
     if args.mode == "serve":
         return serve(service, args.port)
     if args.mode in {"roster-report", "qualification-history", "review-active"}:

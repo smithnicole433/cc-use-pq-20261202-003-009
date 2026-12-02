@@ -38,8 +38,9 @@ def ready(cx, now, trip, kind):
     current = dispatch.current_plan(cx, trip)
     if kind == "pickup" and dispatch.occupied_now(cx, trip, current):
         clash("care_already_assumed", "本组乘务人员或车辆仍在承担上一单照护")
-    if dispatch.qualifications(cx, now, current):
-        clash("plan_qualification_changed", "当前人员或车辆资格已变化")
+    reason = dispatch.qualifications(cx, now, current)
+    if reason:
+        dispatch.qualification_fault(reason)
     if len(dispatch.stable_acknowledgments(cx, now, current)) != 2:
         clash("crew_confirmation_missing", "需核对两名当前乘务人员的有效到岗确认")
     return current
@@ -55,7 +56,16 @@ def counterpart(cx, now, identity, trip, current, kind):
     target = registry.worker_at(cx, trip["receiver"], now)
     if not registry.active_worker(target) or not registry.current_certificate(cx, "worker", target["code"], now):
         clash("receiver_unqualified", "指定接收人没有当前资格")
+    registry.require_duty_live(cx, now, target["code"])
     return target["code"]
+
+
+def assert_distinct_subjects(cx, first_worker, second_worker, message=None):
+    """同一自然人即使使用不同岗位、设备或终端，也不得担任同一次签认的双方。"""
+    first = registry.worker_at(cx, first_worker)
+    second = registry.worker_at(cx, second_worker)
+    if first is not None and second is not None and first["person"] == second["person"]:
+        deny(message or "同一实名主体不能以不同岗位担任同一次签认的双方")
 
 
 def invalidate(cx, now, ceremony, reason):
@@ -72,6 +82,9 @@ def start(cx, now, identity, data):
     kind = data["kind"]
     current = ready(cx, now, trip, kind)
     other = counterpart(cx, now, identity, trip, current, kind)
+    # 发起人的当班权限在发起时核对；未登记当班区间的旧岗位不受影响。
+    registry.require_duty_live(cx, now, identity.worker)
+    assert_distinct_subjects(cx, identity.worker, other)
     verify_alias(trip, data["patient_alias"])
     code = identifier(data["ceremony"], "交接编号")
     if cx.execute("SELECT 1 FROM ceremonies WHERE code=?", (code,)).fetchone():
@@ -89,16 +102,30 @@ def start(cx, now, identity, data):
     expiry = min(now + CEREMONY_TTL, certificate["finish"], badge["valid_until"])
     if kind == "pickup":
         expiry = min(expiry, trip["window_end"])
+    counterpart_row = registry.worker_at(cx, other)
     cx.execute(
-        """INSERT INTO ceremonies(code,trip,plan,stage,trip_version,starter,starter_org,starter_epoch,
-                          starter_badge,starter_certificate,counterpart,started_at,expires_at,state,changed_at)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'open',?)""",
+        """INSERT INTO ceremonies(code,trip,plan,stage,trip_version,starter,starter_org,
+                          starter_person,starter_role,starter_display,starter_epoch,
+                          starter_badge,starter_certificate,counterpart,counterpart_person,
+                          counterpart_role,counterpart_display,started_at,expires_at,state,changed_at)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'open',?)""",
         (code, trip["code"], current["code"], kind, trip["version"], identity.worker, identity.employer,
-         identity.credential_epoch, identity.badge, identity.certificate, other, now, expiry, now),
+         identity.person or identity.worker, identity.role, identity.display,
+         identity.credential_epoch, identity.badge, identity.certificate, other,
+         counterpart_row["person"] if counterpart_row else "",
+         counterpart_row["role"] if counterpart_row else "",
+         counterpart_row["display"] if counterpart_row else "",
+         now, expiry, now),
     )
     ledger.append(cx, now, "custody_opened", identity.worker, code, trip=trip["code"],
-                  audience=parties(trip, kind), facts={"kind": kind, "counterpart": other, "expires_at": expiry})
-    return {"trip": trip["code"], "ceremony": code, "kind": kind, "counterpart": other, "expires_at": expiry}
+                  audience=parties(trip, kind),
+                  facts={"kind": kind, "counterpart": other, "expires_at": expiry,
+                         "starter_person": identity.person, "starter_role": identity.role,
+                         "counterpart_person": counterpart_row["person"] if counterpart_row else None,
+                         "counterpart_role": counterpart_row["role"] if counterpart_row else None})
+    return {"trip": trip["code"], "ceremony": code, "kind": kind, "counterpart": other,
+            "counterpart_role": counterpart_row["role"] if counterpart_row else None,
+            "expires_at": expiry}
 
 
 def parties(trip, kind):
@@ -133,6 +160,11 @@ def finish(cx, now, identity, data):
     if ceremony["plan"] != current["code"]:
         clash("plan_changed", "派遣版本已改变")
     validate_counterpart(identity, ceremony, trip, current)
+    # 确认时再次核对当班权限；接收方岗位尤其需要在此刻仍在当班区间。
+    registry.require_duty_live(cx, now, identity.worker)
+    starter_person = ceremony["starter_person"] or ceremony["starter"]
+    if identity.person and identity.person == starter_person:
+        deny("同一实名主体不能担任同一次签认的双方")
     verify_alias(trip, data["patient_alias"])
     live = proof.stamp_live(cx, now, ceremony["starter_badge"], ceremony["starter"],
                             ceremony["starter_epoch"], ceremony["starter_certificate"])
@@ -150,14 +182,19 @@ def finish(cx, now, identity, data):
     if kind == "arrival":
         orders.close_assignment(cx, now, trip, "delivered")
     ledger.append(cx, now, "custody_transferred", identity.worker, ceremony["code"], trip=trip["code"],
-                  audience=parties(trip, kind), facts={"kind": kind, "receipt": row["seq"], "to": holder})
+                  audience=parties(trip, kind),
+                  facts={"kind": kind, "receipt": row["seq"], "to": holder,
+                         "actor_person": identity.person, "actor_role": identity.role,
+                         "starter_person": ceremony["starter_person"], "starter_role": ceremony["starter_role"]})
     return receipts.render(row, identity)
 
 
 def abort(cx, now, identity, data):
     obj(data, required=("ceremony",))
     ceremony = load(cx, data["ceremony"])
-    if ceremony["starter"] != identity.worker:
+    own_position = ceremony["starter"] == identity.worker
+    own_subject = bool(identity.person) and ceremony["starter_person"] == identity.person
+    if not own_position and not own_subject:
         deny()
     trip = orders.fetch(cx, ceremony["trip"])
     if ceremony["state"] == "completed":

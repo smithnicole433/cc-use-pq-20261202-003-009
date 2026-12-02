@@ -4,10 +4,13 @@ from dataclasses import dataclass
 import json
 import time
 
-from .contract import Fault, clash, fingerprint, identifier, integer, obj, reject, unauthenticated
+from .contract import (
+    Fault, clash, extract_selector, fingerprint, identifier, integer, obj, reject,
+    unauthenticated, without_selector,
+)
 from .credentials import proof, registry, report
 from .evidence import integrity, views
-from .transfers import custody, dispatch, orders, oversight
+from .transfers import custody, dispatch, duty, orders, oversight
 
 
 @dataclass(frozen=True)
@@ -24,6 +27,20 @@ COMMANDS = {
     "release-crew": Command(oversight.release),
     "acknowledge": Command(dispatch.affirm),
     "refresh-crew": Command(dispatch.refresh_in_care),
+    "relay-crew": Command(duty.open_relay),
+    "open-relay": Command(duty.open_relay),
+    "crew-relay": Command(duty.open_relay),
+    "shift-relay": Command(duty.open_relay),
+    "relay-shift": Command(duty.open_relay),
+    "relay-confirm": Command(duty.attest_relay),
+    "confirm-relay": Command(duty.attest_relay),
+    "relay-attest": Command(duty.attest_relay),
+    "attest-relay": Command(duty.attest_relay),
+    "void-relay": Command(duty.void_relay),
+    "cancel-relay": Command(duty.void_relay),
+    "list-relays": Command(duty.list_relays, write=False),
+    "relay-list": Command(duty.list_relays, write=False),
+    "relay-history": Command(duty.list_relays, write=False),
     "open-custody": Command(custody.start),
     "confirm-custody": Command(custody.finish),
     "abort-custody": Command(custody.abort),
@@ -62,22 +79,26 @@ class Gateway:
         return integer(int(self.clock()), "服务时间")
 
     def request_challenge(self, request):
-        purpose, _, digest, _, _ = command_parts(request, ())
+        purpose, _, digest, body, _ = command_parts(request, ())
+        selection = extract_selector(body)
         with self.database.transaction(write=True) as cx:
-            return proof.request(cx, self.now(), request["badge"], purpose, digest)
+            return proof.request(cx, self.now(), request["badge"], purpose, digest, selection=selection)
 
     def command(self, request):
         purpose, request_id, digest, body, operation = command_parts(request, ("challenge", "response"))
+        selection = extract_selector(body)
+        business_body = without_selector(body)
         issue = None
         with self.database.transaction(write=True) as cx:
             now = self.now()
             actor = proof.finish(
-                cx, now, self.master, request["badge"], request["challenge"], request["response"], purpose, digest,
+                cx, now, self.master, request["badge"], request["challenge"], request["response"],
+                purpose, digest, selection=selection,
             )
             if actor is not None:
                 cx.execute("SAVEPOINT business")
                 try:
-                    result = self.apply(cx, now, actor, operation, request_id, digest, body)
+                    result = self.apply(cx, now, actor, operation, request_id, digest, business_body)
                 except Fault as exc:
                     cx.execute("ROLLBACK TO business")
                     issue = exc
@@ -110,6 +131,14 @@ class Gateway:
     def import_roster(self, manifest):
         with self.database.transaction(write=True) as cx:
             return registry.import_roster(cx, self.now(), manifest)
+
+    def register_duty(self, request):
+        with self.database.transaction(write=True) as cx:
+            return registry.register_duty(cx, self.now(), request)
+
+    def close_duty(self, duty, reason="shift_closed"):
+        with self.database.transaction(write=True) as cx:
+            return registry.close_duty(cx, self.now(), duty, reason)
 
     def issue_badge(self, request, *, save=None):
         with self.database.transaction(write=True) as cx:

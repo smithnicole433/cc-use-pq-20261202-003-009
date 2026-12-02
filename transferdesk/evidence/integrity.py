@@ -57,17 +57,41 @@ def check_stage(cx, trip):
     return None
 
 
+def check_relays(cx, trip):
+    for relay in cx.execute("SELECT * FROM relays WHERE trip=? ORDER BY created_at,code", (trip["code"],)):
+        if relay["state"] == "completed":
+            if relay["from_confirmed_at"] is None or relay["to_confirmed_at"] is None or relay["completed_at"] is None:
+                return issue("relay_without_verification", trip["code"])
+            new_plan = cx.execute("SELECT * FROM plans WHERE code=?", (relay["new_plan"],)).fetchone()
+            old_plan = cx.execute("SELECT * FROM plans WHERE code=?", (relay["plan"],)).fetchone()
+            if new_plan is None or new_plan["trip"] != trip["code"] or old_plan is None:
+                return issue("relay_plan_missing", trip["code"])
+            seat = relay["seat"]
+            if new_plan[seat] != relay["to_worker"] or old_plan[seat] != relay["from_worker"]:
+                return issue("relay_seat_mismatch", trip["code"])
+            if old_plan["closed_at"] is None or old_plan["close_reason"] != "shift_relay":
+                return issue("relay_old_commitment_open", trip["code"])
+            if relay["from_person"] == relay["to_person"]:
+                return issue("relay_same_subject", trip["code"])
+        elif relay["state"] == "open" and (
+            relay["from_confirmed_at"] is not None or relay["to_confirmed_at"] is not None
+        ) and relay["from_confirmed_at"] is not None and relay["to_confirmed_at"] is not None:
+            return issue("relay_not_completed", trip["code"])
+    return None
+
+
 def inspect(cx):
     chain = ledger.inspect(cx)
     sqlite_result = cx.execute("PRAGMA integrity_check(1)").fetchone()[0]
     related = cx.execute("PRAGMA foreign_key_check").fetchone()
     counts = {
         table: cx.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
-        for table in ("employers", "workers", "trips", "plans", "custody_receipts")
+        for table in ("employers", "workers", "persons", "duties", "trips", "plans",
+                      "relays", "custody_receipts")
     }
     problems = []
     for trip in cx.execute("SELECT * FROM trips ORDER BY code"):
-        for check in (check_plan, check_stage, check_receipt_evidence):
+        for check in (check_plan, check_stage, check_receipt_evidence, check_relays):
             result = check(cx, trip)
             if result is not None:
                 problems.append(result)
@@ -101,6 +125,11 @@ def check_receipt_evidence(cx, trip):
             badge = cx.execute("SELECT worker FROM badges WHERE code=?", (fact[f"{side}_badge"],)).fetchone()
             if credential is None or badge is None or credential["worker"] != person or badge["worker"] != person:
                 return issue("receipt_identity_mismatch", trip["code"])
+            position = cx.execute("SELECT person,role FROM workers WHERE code=?", (person,)).fetchone()
+            frozen_person = fact[f"{side}_person"] or person
+            frozen_role = fact[f"{side}_role"]
+            if position is None or frozen_person != position["person"] or (frozen_role and frozen_role != position["role"]):
+                return issue("receipt_role_frozen", trip["code"])
         events = cx.execute(
             """SELECT actor,at FROM events WHERE trip=? AND subject=? AND action='custody_transferred'""",
             (trip["code"], fact["ceremony"]),

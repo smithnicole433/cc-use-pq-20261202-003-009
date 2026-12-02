@@ -1,6 +1,7 @@
 """按岗位呈现转运工作清单、床旁代号与接收事实。"""
 
 from ..contract import STAGES, deny, identifier, integer, missing, obj, selection
+from ..credentials import registry
 from ..transfers import dispatch, orders
 from . import receipts
 
@@ -56,6 +57,15 @@ def trip_projection(cx, now, who, trip):
     if plan_visible(who, trip, current):
         result["plan"] = {
             key: current[key] for key in ("code", "driver", "escort", "vehicle", "closed_at", "close_reason")
+        }
+        result["plan"]["crew"] = {
+            role: {
+                "worker": current[role],
+                "person": registry.worker_at(cx, current[role])["person"],
+                "role": role,
+                "display": registry.worker_at(cx, current[role])["display"],
+            }
+            for role in ("driver", "escort")
         }
         if current["closed_at"] is None:
             result["plan"]["confirmed_roles"] = sorted(
@@ -117,11 +127,14 @@ def pending(cx, now, who, data):
     obj(data, optional=("after", "limit"))
     limit = integer(data.get("limit", 30), "页长", low=1, high=80)
     after = identifier(data["after"], "游标") if "after" in data else ""
+    person = who.person or who.worker
     rows = cx.execute(
-        """SELECT code,trip,plan,stage,starter,counterpart,started_at,expires_at
+        """SELECT code,trip,plan,stage,starter,counterpart,starter_person,counterpart_person,
+                  starter_role,counterpart_role,started_at,expires_at
            FROM ceremonies WHERE code>? AND state='open' AND expires_at>?
-             AND (starter=? OR counterpart=?) ORDER BY code LIMIT ?""",
-        (after, now, who.worker, who.worker, limit + 1),
+             AND (starter=? OR counterpart=? OR starter_person=? OR counterpart_person=?)
+           ORDER BY code LIMIT ?""",
+        (after, now, who.worker, who.worker, person, person, limit + 1),
     ).fetchall()
     result = [dict(row) for row in rows[:limit]]
     return {"items": result, "next_after": result[-1]["code"] if len(rows) > limit else None}
